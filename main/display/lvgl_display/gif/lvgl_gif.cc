@@ -1,4 +1,7 @@
 #include "lvgl_gif.h"
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS
+#include "../../display_fps_diagnostics.h"
+#endif
 #include <esp_log.h>
 #include <cstring>
 
@@ -12,7 +15,21 @@ LvglGif::LvglGif(const lv_img_dsc_t* img_dsc)
         return;
     }
 
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS
+    lv_mem_monitor_t memory_before = {};
+    lv_mem_monitor(&memory_before);
+#endif
     gif_ = gd_open_gif_data(img_dsc->data);
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS
+    lv_mem_monitor_t memory_after = {};
+    lv_mem_monitor(&memory_after);
+    ESP_LOGI(TAG, "GIF open cache=%d loaded=%d LVGL free=%lu->%lu largest=%lu->%lu",
+             GIFDEC_USE_LZW_CACHE ? 1 : 0, gif_ != nullptr,
+             static_cast<unsigned long>(memory_before.free_size),
+             static_cast<unsigned long>(memory_after.free_size),
+             static_cast<unsigned long>(memory_before.free_biggest_size),
+             static_cast<unsigned long>(memory_after.free_biggest_size));
+#endif
     if (!gif_) {
         ESP_LOGE(TAG, "Failed to open GIF from image descriptor");
         return;
@@ -194,11 +211,26 @@ void LvglGif::NextFrame() {
 
     last_call_ = lv_tick_get();
 
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS
+    DisplayFpsDiagnostics::GifFrameTiming timing;
+    timing.source = gif_->data;
+    timing.width = gif_->width;
+    timing.height = gif_->height;
+    // This lateness includes previous frame work, LVGL refresh and preemption;
+    // it is not a measurement of scheduler time alone.
+    timing.due_late_ms = elapsed - static_cast<uint32_t>(gif_->gce.delay) * 10;
+    timing.start_us = esp_timer_get_time();
+#endif
     // Save file position before getting next frame to detect loop
     uint32_t pos_before = gif_->f_rw_p;
 
     // Get next frame
     int has_next = gd_get_frame(gif_);
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS
+    timing.decoded_us = esp_timer_get_time();
+    // Read after decoding: gce.delay now belongs to the newly submitted frame.
+    timing.delay_ms = static_cast<uint32_t>(gif_->gce.delay) * 10;
+#endif
     if (has_next == 0) {
         // Animation truly finished (non-infinite loop)
         playing_ = false;
@@ -222,12 +254,22 @@ void LvglGif::NextFrame() {
 
     // Render current frame
     if (gif_->canvas) {
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS
+        timing.canvas_start_us = esp_timer_get_time();
+#endif
         gd_render_frame(gif_, gif_->canvas);
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS
+        timing.canvas_done_us = esp_timer_get_time();
+#endif
         
         // Call frame callback if set
         if (frame_callback_) {
             frame_callback_();
         }
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS
+        timing.submitted_us = esp_timer_get_time();
+        DisplayFpsDiagnostics::GifSubmitted(timing);
+#endif
     }
 }
 

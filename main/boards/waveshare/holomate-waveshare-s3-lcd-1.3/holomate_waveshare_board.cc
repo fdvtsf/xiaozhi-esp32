@@ -3,6 +3,7 @@
 #include "codecs/box_audio_codec.h"
 #include "config.h"
 #include "display/lcd_display.h"
+#include "mcp_server.h"
 #include "wifi_board.h"
 
 #include <driver/gpio.h>
@@ -16,6 +17,10 @@
 #include <esp_pm.h>
 #include <esp_sleep.h>
 #include <esp_timer.h>
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+#include <esp_eaf_player.h>
+#include <src/misc/cache/lv_cache.h>
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -30,6 +35,12 @@
 
 namespace {
 constexpr const char* TAG = "HoloMateWaveshare";
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+extern const uint8_t idle_eaf_start[] asm("_binary_holomate_idle_eaf4_start");
+extern const uint8_t idle_eaf_end[] asm("_binary_holomate_idle_eaf4_end");
+extern const uint8_t active_eaf_start[] asm("_binary_holomate_active_eaf4_start");
+extern const uint8_t active_eaf_end[] asm("_binary_holomate_active_eaf4_end");
+#endif
 constexpr float kThermalThrottleOnC = 80.0f;
 constexpr float kThermalThrottleOffC = 72.0f;
 constexpr float kThermalCriticalOnC = 90.0f;
@@ -76,29 +87,45 @@ public:
         : SpiLcdDisplay(panel_io, panel, width, height, offset_x, offset_y, mirror_x, mirror_y,
                         swap_xy) {}
 
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    ~HoloMateWaveshareDisplay() override {
+        DisplayLockGuard lock(this);
+    }
+#endif
+
     void SetupUI() override {
         SpiLcdDisplay::SetupUI();
+        SpiLcdDisplay::SetHideSubtitle(true);
 
         // Keep the status overlays hidden and let the emotion image use the
-        // display. Chat subtitles remain available at the bottom of the LCD.
+        // display without subtitle overlays.
         DisplayLockGuard lock(this);
         HideUiOverlays();
         ConfigureFullscreenEmotion();
     }
 
     void SetEmotion(const char* emotion) override {
-        SpiLcdDisplay::SetEmotion(emotion);
-
-        // The generic display falls back to a font icon when an emotion asset is
-        // missing. Suppress that fallback here so this screen never shows text or
-        // icons, and reapply sizing for every static image/GIF transition.
-        DisplayLockGuard lock(this);
-        HideUiOverlays();
-        ConfigureFullscreenEmotion();
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+        {
+            DisplayLockGuard lock(this);
+            // Listening also requests "neutral", as does the start of TTS.
+            // Select by playback state so "neutral" does not stop the talking clip.
+            const auto state = Application::GetInstance().GetDeviceState();
+            const bool idle = state != kDeviceStateSpeaking && state != kDeviceStateNotifying;
+            if (emoji_image_ != nullptr && ShowEaf(idle)) {
+                HideUiOverlays();
+                ConfigureFullscreenEmotion();
+                return;
+            }
+        }
+#endif
+        ShowOriginalEmotion(emotion);
     }
 
     void SetChatMessage(const char* role, const char* content) override {
-        SpiLcdDisplay::SetChatMessage(role, content);
+        // Skip text layout and redraw work while testing animation/audio load.
+        (void)role;
+        (void)content;
     }
 
     void SetStatus(const char* status) override { (void)status; }
@@ -116,6 +143,115 @@ public:
     void UpdateStatusBar(bool update_all = false) override { (void)update_all; }
 
 private:
+    void ShowOriginalEmotion(const char* emotion) {
+        SpiLcdDisplay::SetEmotion(emotion);
+
+        // The generic display falls back to a font icon when an emotion asset is
+        // missing. Suppress that fallback here so this screen never shows text or
+        // icons, and reapply sizing for every static image/GIF transition.
+        DisplayLockGuard lock(this);
+        HideUiOverlays();
+        ConfigureFullscreenEmotion();
+    }
+
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    esp_eaf_player_t* eaf_player_ = nullptr;
+    lv_timer_t* eaf_timer_ = nullptr;
+    lv_image_dsc_t eaf_image_{};
+    uint32_t eaf_index_ = 0;
+    uint32_t eaf_frame_count_ = 0;
+    bool eaf_idle_ = false;
+
+    void StopEaf() {
+        if (eaf_timer_) {
+            lv_timer_delete(eaf_timer_);
+            eaf_timer_ = nullptr;
+        }
+        if (eaf_player_) {
+            if (eaf_image_.data) {
+                lv_image_set_src(emoji_image_, nullptr);
+                lv_image_cache_drop(&eaf_image_);
+                eaf_image_.data = nullptr;
+            }
+            esp_eaf_player_close(eaf_player_);
+            eaf_player_ = nullptr;
+        }
+    }
+
+    bool ShowEaf(bool idle) {
+        if (eaf_player_ && idle == eaf_idle_) {
+            return true;
+        }
+        StopEaf();
+        const auto* start = idle ? idle_eaf_start : active_eaf_start;
+        const auto* end = idle ? idle_eaf_end : active_eaf_end;
+        const esp_eaf_player_config_t config = ESP_EAF_PLAYER_CONFIG_DEFAULT();
+        if (esp_eaf_player_open_memory(start, end - start, &config, &eaf_player_) != ESP_OK) {
+            ESP_LOGW(TAG, "Cannot open embedded EAF4; falling back to GIF");
+            return false;
+        }
+        const auto* info = esp_eaf_player_get_info(eaf_player_);
+        if (!info || info->width != DISPLAY_WIDTH || info->height != DISPLAY_HEIGHT ||
+            info->pixel_format != ESP_EAF_OUT_RGB565 || info->has_alpha ||
+            !info->frame_count || !info->period_ms) {
+            StopEaf();
+            return false;
+        }
+        if (gif_controller_) {
+            gif_controller_->Stop();
+            gif_controller_.reset();
+        }
+        eaf_image_.header.magic = LV_IMAGE_HEADER_MAGIC;
+        eaf_image_.header.flags = LV_IMAGE_FLAGS_MODIFIABLE;
+        eaf_image_.header.cf = LV_COLOR_FORMAT_RGB565;
+        eaf_image_.header.w = info->width;
+        eaf_image_.header.h = info->height;
+        eaf_image_.header.stride = info->width * 2;
+        eaf_image_.data_size = info->width * info->height * 2;
+        const uint32_t period = info->period_ms;
+        eaf_frame_count_ = info->frame_count;
+        eaf_index_ = 0;
+        eaf_idle_ = idle;
+        if (!ShowNextEafFrame()) {
+            StopEaf();
+            return false;
+        }
+        lv_obj_remove_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+        eaf_timer_ = lv_timer_create([](lv_timer_t* timer) {
+            auto* self = static_cast<HoloMateWaveshareDisplay*>(lv_timer_get_user_data(timer));
+            if (!self->ShowNextEafFrame()) {
+                ESP_LOGW(TAG, "Embedded EAF4 decode failed; falling back to GIF");
+                self->StopEaf();
+                self->ShowOriginalEmotion("neutral");
+            }
+        }, period, this);
+        if (!eaf_timer_) {
+            StopEaf();
+            return false;
+        }
+        ESP_LOGI(TAG, "EAF4 clip=%s frames=%u period=%ums",
+                 idle ? "idle" : "active", (unsigned)eaf_frame_count_, (unsigned)period);
+        return true;
+    }
+
+    bool ShowNextEafFrame() {
+        const auto result = eaf_index_ == 0 ? esp_eaf_player_seek(eaf_player_, 0)
+                                            : esp_eaf_player_next(eaf_player_);
+        if (result != ESP_OK) {
+            return false;
+        }
+        const auto* frame = esp_eaf_player_get_frame(eaf_player_);
+        if (!frame || !frame->pixels || frame->stride != eaf_image_.header.stride ||
+            frame->pixel_bytes < eaf_image_.data_size) {
+            return false;
+        }
+        eaf_image_.data = frame->pixels;
+        lv_image_set_src(emoji_image_, &eaf_image_);
+        eaf_index_ = (eaf_index_ + 1) % eaf_frame_count_;
+        return true;
+    }
+#endif
+
     void HideUiOverlays() {
         lv_obj_t* overlays[] = {
             top_bar_,           status_bar_,         emoji_label_, network_label_,
@@ -343,6 +479,27 @@ private:
                  DISPLAY_OFFSET_Y);
     }
 
+    void InitializeTools() {
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+        McpServer::GetInstance().AddTool(
+            "self.audio.set_conversation_mode",
+            "切换并保存交互模式。开启自然对话/开启实时对话/允许打断小智：mode=NATURAL；"
+            "关闭自然对话/关闭连续对话：mode=WAKE_ONLY（播放时仅唤醒词打断）。"
+            "自然模式依赖服务器实时ASR与TTS取消支持。",
+            PropertyList({Property("mode", kPropertyTypeString)}),
+            [](const PropertyList& properties) -> ToolResult {
+                auto mode = properties["mode"].value<std::string>();
+                if (mode != "NATURAL" && mode != "WAKE_ONLY")
+                    return std::unexpected("mode must be NATURAL or WAKE_ONLY");
+                if (!Application::GetInstance().SetConversationMode(
+                        mode == "NATURAL" ? ConversationMode::Natural : ConversationMode::WakeOnly))
+                    return std::unexpected("Cannot save conversation mode");
+                return std::string("{\"mode\":\"") + mode +
+                       "\",\"persisted\":true,\"server_capability_verified\":false}";
+            });
+#endif
+    }
+
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             Application::GetInstance().Schedule([this]() {
@@ -361,6 +518,7 @@ public:
         InitializeAudioI2c();
         InitializeDisplay();
         InitializeButtons();
+        InitializeTools();
         InitializeThermalProtection();
         InitializeTemperature();
     }

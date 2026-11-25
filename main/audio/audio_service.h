@@ -19,7 +19,9 @@
 #include "esp_opus_enc.h"
 
 #include "audio_codec.h"
+#if CONFIG_USE_AUDIO_DEBUGGER
 #include "audio_debugger.h"
+#endif
 #include "audio_engine.h"
 #include "fixed_queue.h"
 #include "ogg_demuxer.h"
@@ -87,6 +89,9 @@ struct AudioServiceCallbacks {
     // Fired when the decode/playback queues and their in-flight work are drained.
     std::function<void(void)> on_playback_drained;
     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+    std::function<void(uint32_t id, int64_t submitted_us)> on_response_pcm_submitted;
+#endif
 };
 
 enum AudioTaskType {
@@ -101,6 +106,9 @@ struct AudioTask {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+    uint32_t response_latency_id = 0;
+#endif
 };
 
 struct DebugStatistics {
@@ -135,7 +143,7 @@ public:
 
     void EnableWakeWordDetection(bool enable);
     void ReleaseWakeWordResources();
-    void EnableVoiceProcessing(bool enable);
+    void EnableVoiceProcessing(bool enable, bool reset_playback = true);
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
     void EnableWakeWordAec(bool enable);
@@ -153,7 +161,9 @@ private:
     AudioCodec* codec_ = nullptr;
     AudioServiceCallbacks callbacks_;
     std::unique_ptr<AudioEngine> audio_engine_;
+#if CONFIG_USE_AUDIO_DEBUGGER
     std::unique_ptr<AudioDebugger> audio_debugger_;
+#endif
     void* opus_encoder_ = nullptr;
     void* opus_decoder_ = nullptr;
     std::mutex decoder_mutex_;
@@ -199,7 +209,7 @@ private:
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 
     bool audio_engine_initialized_ = false;
-    bool voice_detected_ = false;
+    std::atomic<bool> voice_detected_{false};
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else

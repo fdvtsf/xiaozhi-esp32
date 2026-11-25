@@ -17,6 +17,97 @@ BOARD_DIR = builder.CONFIG.parent
 
 
 class HoloMateWaveshareTests(unittest.TestCase):
+    def test_aec_off_retains_dual_mic_and_conversation_configuration(self):
+        baseline = builder.load_settings(display_fps=True, gif_lzw_cache=True)
+        disabled = builder.load_settings(display_fps=True, gif_lzw_cache=True,
+                                         disable_device_aec=True)
+        self.assertEqual({key for key in baseline if baseline[key] != disabled[key]},
+                         {"CONFIG_USE_DEVICE_AEC"})
+        self.assertEqual(disabled["CONFIG_USE_DEVICE_AEC"], "n")
+        self.assertEqual(disabled["CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE"], "y")
+        source = (ROOT / "main/audio/engines/afe_audio_engine.cc").read_text(encoding="utf-8")
+        self.assertIn("afe_config->aec_init = codec_->input_reference() && kUseDeviceAec", source)
+        self.assertIn("afe_config->se_init = true", source)
+        kconfig = (ROOT / "main/Kconfig.projbuild").read_text(encoding="utf-8")
+        mode = kconfig.split("config HOLOMATE_DUAL_CONVERSATION_MODE", 1)[1].split(
+            "config USE_SERVER_AEC", 1)[0]
+        self.assertNotIn("&& USE_DEVICE_AEC", mode)
+
+    def test_gif_lzw_cache_only_changes_the_decoder_switch(self):
+        normal = builder.load_settings(display_fps=True)
+        cached = builder.load_settings(display_fps=True, gif_lzw_cache=True)
+        self.assertEqual({key for key in normal if normal[key] != cached[key]},
+                         {"CONFIG_HOLOMATE_GIF_LZW_CACHE"})
+
+    def test_response_latency_is_opt_in_and_independent_of_other_diagnostics(self):
+        normal = builder.load_settings()
+        diagnostic = builder.load_settings(response_latency=True)
+        self.assertEqual({key for key in normal if normal[key] != diagnostic[key]},
+                         {"CONFIG_RESPONSE_LATENCY_DIAGNOSTICS"})
+        self.assertEqual(normal["CONFIG_RESPONSE_LATENCY_DIAGNOSTICS"], "n")
+        self.assertEqual(diagnostic["CONFIG_RESPONSE_LATENCY_DIAGNOSTICS"], "y")
+
+    def test_display_fps_is_opt_in_and_keeps_audio_diagnostics_off(self):
+        normal = builder.load_settings()
+        diagnostic = builder.load_settings(display_fps=True)
+        self.assertEqual({key for key in normal if normal[key] != diagnostic[key]},
+                         {"CONFIG_DISPLAY_FPS_DIAGNOSTICS"})
+        self.assertEqual(normal["CONFIG_DISPLAY_FPS_DIAGNOSTICS"], "n")
+        self.assertEqual(diagnostic["CONFIG_AUDIO_DIAGNOSTICS"], "n")
+
+    def test_display_fps_uses_last_strip_completion_and_keeps_flush_ready(self):
+        source = (ROOT / "main/display/display_fps_diagnostics.h").read_text(encoding="utf-8")
+        self.assertIn("#if CONFIG_DISPLAY_FPS_DIAGNOSTICS", source)
+        self.assertIn("lv_display_flush_is_last(display)", source)
+        callback = source.split("inline bool FlushComplete(", 1)[1].split("inline void Report", 1)[0]
+        self.assertIn("if (last)", callback)
+        self.assertIn("lv_display_flush_ready(display)", callback)
+        self.assertNotIn("ESP_LOG", callback)
+        self.assertIn("lv_timer_create(Report, 5000, nullptr)", source)
+
+    def test_gif_stage_timing_is_guarded_and_covers_the_submission(self):
+        source = (ROOT / "main/display/lvgl_display/gif/lvgl_gif.cc").read_text(encoding="utf-8")
+        disabled = re.sub(r"#if CONFIG_DISPLAY_FPS_DIAGNOSTICS\n.*?#endif\n", "", source,
+                          flags=re.DOTALL)
+        self.assertNotIn("timing.", disabled)
+        self.assertNotIn("DisplayFpsDiagnostics", disabled)
+        self.assertNotIn("esp_timer_get_time", disabled)
+        markers = (
+            "timing.start_us = esp_timer_get_time()", "gd_get_frame(gif_)",
+            "timing.decoded_us = esp_timer_get_time()", "timing.delay_ms =",
+            "timing.canvas_start_us = esp_timer_get_time()",
+            "gd_render_frame(gif_, gif_->canvas)",
+            "timing.canvas_done_us = esp_timer_get_time()", "frame_callback_()",
+            "timing.submitted_us = esp_timer_get_time()", "GifSubmitted(timing)",
+        )
+        next_frame = source.split("void LvglGif::NextFrame()", 1)[1]
+        positions = [next_frame.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_gif_stage_aggregates_reset_with_the_fps_window(self):
+        source = (ROOT / "main/display/display_fps_diagnostics.h").read_text(encoding="utf-8")
+        before, guarded = source.split("#if CONFIG_DISPLAY_FPS_DIAGNOSTICS || CONFIG_HOLOMATE_SPI_FLUSH_BLOCKING_WAIT\n", 1)
+        body, after = guarded.rsplit("#endif", 1)
+        self.assertTrue(body.rstrip().endswith("}  // namespace DisplayFpsDiagnostics"))
+        self.assertFalse(after.strip())
+        disabled = before + after
+        self.assertNotIn("GifStageSamples", disabled)
+        self.assertNotIn("esp_timer_get_time", disabled)
+        self.assertIn("gif_stages = {};", source)
+        self.assertIn("gif.last_us = submitted.last_us;", source)
+        for stage in ("decode", "canvas", "submit", "due_late"):
+            self.assertIn(f"{stage}_avg/max=", source)
+        self.assertIn("mixed_sources = true;", source)
+        self.assertIn("delay_min/max=", source)
+        self.assertIn('ESP_LOGI("DisplayGIF",', source)
+
+    def test_spi_dma_wait_is_opt_in(self):
+        key = "CONFIG_HOLOMATE_SPI_FLUSH_BLOCKING_WAIT"
+        self.assertEqual(builder.load_settings(display_fps=True)[key], "n")
+        dma_only = builder.load_settings(dma_wait=True)
+        self.assertEqual(dma_only[key], "y")
+        self.assertEqual(dma_only["CONFIG_DISPLAY_FPS_DIAGNOSTICS"], "n")
+
     def test_temperature_is_cached_and_outside_audio_pipeline(self):
         source = (BOARD_DIR / "holomate_waveshare_board.cc").read_text(encoding="utf-8")
         self.assertIn("TEMPERATURE_SENSOR_CONFIG_DEFAULT(50, 125)", source)
@@ -77,7 +168,7 @@ class HoloMateWaveshareTests(unittest.TestCase):
             build = root / builder.DIAGNOSTIC_BUILD
 
             def fake_idf(command, **kwargs):
-                self.assertEqual(command[command.index("-B") + 1], str(build))
+                self.assertEqual(Path(command[command.index("-B") + 1]), build)
                 if command[-1] == "reconfigure":
                     (build / "sdkconfig").write_text(
                         "\n".join(f"{key}={value}" for key, value in expected.items()),
@@ -246,11 +337,17 @@ class HoloMateWaveshareTests(unittest.TestCase):
         self.assertIn("dual_mic_with_reference ? AFE_MODE_LOW_COST : AFE_MODE_HIGH_PERF",
                       afe_source)
 
-    def test_fullscreen_emotion_display_with_subtitles(self):
+    def test_fullscreen_emotion_display_without_subtitles(self):
         source = (BOARD_DIR / "holomate_waveshare_board.cc").read_text(encoding="utf-8")
         self.assertIn("class HoloMateWaveshareDisplay : public SpiLcdDisplay", source)
         self.assertIn("void SetChatMessage(const char* role, const char* content) override", source)
-        self.assertIn("SpiLcdDisplay::SetChatMessage(role, content)", source)
+        self.assertIn("SpiLcdDisplay::SetHideSubtitle(true)", source)
+        self.assertNotIn("SpiLcdDisplay::SetChatMessage(role, content)", source)
+        chat_message = source.split(
+            "void SetChatMessage(const char* role, const char* content) override", 1
+        )[1].split("}", 1)[0]
+        self.assertIn("(void)role;", chat_message)
+        self.assertIn("(void)content;", chat_message)
         self.assertIn("void SetStatus(const char* status) override", source)
         self.assertIn("void UpdateStatusBar(bool update_all = false) override", source)
         for member in ("top_bar_", "status_bar_", "emoji_label_",

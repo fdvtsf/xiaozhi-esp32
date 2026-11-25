@@ -6,6 +6,14 @@ extern "C" {
 #endif
 
 #include <lvgl.h>
+#include "sdkconfig.h"
+
+// Keep the local decoder independent of LVGL's built-in GIF widget switch.
+#if LV_GIF_CACHE_DECODE_DATA || CONFIG_HOLOMATE_GIF_LZW_CACHE
+#define GIFDEC_USE_LZW_CACHE 1
+#else
+#define GIFDEC_USE_LZW_CACHE 0
+#endif
 
 #include <stdint.h>
 
@@ -46,7 +54,7 @@ typedef struct _gd_GIF {
     uint16_t fx, fy, fw, fh;
     uint8_t bgindex;
     uint8_t * canvas, * frame;
-#if LV_GIF_CACHE_DECODE_DATA
+#if GIFDEC_USE_LZW_CACHE
     uint8_t *lzw_cache;
 #endif
 } gd_GIF;

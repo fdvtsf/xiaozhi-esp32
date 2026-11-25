@@ -1,4 +1,7 @@
 #include "lcd_display.h"
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS || CONFIG_HOLOMATE_SPI_FLUSH_BLOCKING_WAIT
+#include "display_fps_diagnostics.h"
+#endif
 #include "assets/lang_config.h"
 #include "gif/lvgl_gif.h"
 #include "lvgl_theme.h"
@@ -210,6 +213,17 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
     if (offset_x != 0 || offset_y != 0) {
         lv_display_set_offset(display_, offset_x, offset_y);
     }
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS
+    {
+        DisplayLockGuard lock(this);
+        fps_diagnostic_timer_ = DisplayFpsDiagnostics::Attach(panel_io_, display_);
+    }
+#elif CONFIG_HOLOMATE_SPI_FLUSH_BLOCKING_WAIT
+    {
+        DisplayLockGuard lock(this);
+        DisplayFpsDiagnostics::Attach(panel_io_, display_);
+    }
+#endif
 }
 
 // RGB LCD implementation
@@ -322,6 +336,12 @@ MipiLcdDisplay::MipiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel
 }
 
 LcdDisplay::~LcdDisplay() {
+#if CONFIG_DISPLAY_FPS_DIAGNOSTICS
+    if (fps_diagnostic_timer_ != nullptr) {
+        DisplayLockGuard lock(this);
+        lv_timer_delete(fps_diagnostic_timer_);
+    }
+#endif
     SetPreviewImage(nullptr);
 
     // Clean up GIF controller

@@ -1,6 +1,8 @@
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
 
+#include "sdkconfig.h"
+
 #include <cJSON.h>
 #include <chrono>
 #include <functional>
@@ -13,6 +15,9 @@ struct AudioStreamPacket {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+    uint32_t response_latency_id = 0;
+#endif
     std::vector<uint8_t> payload;
 };
 

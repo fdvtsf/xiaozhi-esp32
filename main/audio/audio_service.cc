@@ -357,7 +357,16 @@ void AudioService::AudioOutputTask() {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
         }
 
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+        const int64_t submitted_us =
+            task.response_latency_id != 0 && !task.pcm.empty() ? esp_timer_get_time() : 0;
+#endif
         codec_->OutputData(task.pcm);
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+        if (submitted_us != 0 && callbacks_.on_response_pcm_submitted) {
+            callbacks_.on_response_pcm_submitted(task.response_latency_id, submitted_us);
+        }
+#endif
 
         /* Update the last output time */
         last_output_time_ = std::chrono::steady_clock::now();
@@ -414,6 +423,9 @@ void AudioService::OpusCodecTask() {
             task.timestamp = packet->timestamp;
             task.playback_id = packet->playback_id;
             task.media_position_ms = packet->media_position_ms;
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+            task.response_latency_id = packet->response_latency_id;
+#endif
 
             SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
             bool decoded = false;
@@ -685,13 +697,14 @@ void AudioService::EnableWakeWordDetection(bool enable) {
             xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
             return;
         }
-        {
+        if (!IsWakeWordRunning() && !IsAudioProcessorRunning()) {
             std::lock_guard<std::mutex> lock(input_resampler_mutex_);
             if (input_resampler_ != nullptr) {
                 esp_ae_rate_cvt_reset(input_resampler_);
             }
         }
-        audio_engine_->EnableWakeWordDetection(true);
+        if (!audio_engine_->IsWakeWordDetectionEnabled())
+            audio_engine_->EnableWakeWordDetection(true);
         xEventGroupSetBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
     } else {
         if (audio_engine_initialized_) {
@@ -715,18 +728,19 @@ void AudioService::ReleaseWakeWordResources() {
 #endif
 }
 
-void AudioService::EnableVoiceProcessing(bool enable) {
+void AudioService::EnableVoiceProcessing(bool enable, bool reset_playback) {
     ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
 
     if (enable) {
         if (!InitializeAudioEngine()) {
             return;
         }
-        ResetDecoder();
-        audio_input_need_warmup_ = true;
+        if (reset_playback)
+            ResetDecoder();
+        audio_input_need_warmup_ = reset_playback;
         {
             std::lock_guard<std::mutex> lock(input_resampler_mutex_);
-            if (input_resampler_ != nullptr) {
+            if (reset_playback && input_resampler_ != nullptr) {
                 esp_ae_rate_cvt_reset(input_resampler_);
             }
         }

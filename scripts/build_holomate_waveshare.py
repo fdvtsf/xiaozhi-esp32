@@ -19,11 +19,13 @@ CONFIG = ROOT / "main/boards/waveshare" / BOARD / "config.json"
 DEFAULT_BUILD = "build-holomate-waveshare-idf6"
 DIAGNOSTIC_BUILD = "build-holomate-waveshare-idf6-diagnostics"
 TDM_MAP_BUILD = "build-holomate-waveshare-idf6-tdm-map"
+RESPONSE_LATENCY_BUILD = "build-holomate-waveshare-idf6-response-latency"
 
 # The local firmware profile keeps the existing model and flash layout; upstream
 # config.json describes hardware only. Also validate the SRAM-saving defaults
 # so an old generated sdkconfig cannot silently disable upstream memory fixes.
 LOCAL_PROFILE = {
+    "CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE": "y",
     "CONFIG_ESPTOOLPY_FLASHSIZE_16MB": "y",
     "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions/v2/16m.csv"',
     "CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS": "n",
@@ -48,11 +50,20 @@ def validate_pcm_server(value):
     return value
 
 
-def load_settings(audio_diagnostics=False, pcm_server=None, tdm_map=False):
+def load_settings(audio_diagnostics=False, pcm_server=None, tdm_map=False, display_fps=False,
+                  response_latency=False, gif_lzw_cache=False, disable_device_aec=False,
+                  dma_wait=False, eaf_assets=False):
     config = json.loads(CONFIG.read_text(encoding="utf-8"))
     build = next(item for item in config["builds"] if item["name"] == BOARD)
     settings = dict(line.split("=", 1) for line in build["sdkconfig_append"])
     settings.update(LOCAL_PROFILE)
+    if disable_device_aec:
+        settings["CONFIG_USE_DEVICE_AEC"] = "n"
+    settings["CONFIG_DISPLAY_FPS_DIAGNOSTICS"] = "y" if display_fps else "n"
+    settings["CONFIG_HOLOMATE_SPI_FLUSH_BLOCKING_WAIT"] = "y" if dma_wait else "n"
+    settings["CONFIG_HOLOMATE_EAF_EXPRESSIONS"] = "y" if eaf_assets else "n"
+    settings["CONFIG_HOLOMATE_GIF_LZW_CACHE"] = "y" if gif_lzw_cache else "n"
+    settings["CONFIG_RESPONSE_LATENCY_DIAGNOSTICS"] = "y" if response_latency else "n"
     settings["CONFIG_AUDIO_DIAGNOSTICS"] = "y" if audio_diagnostics or pcm_server or tdm_map else "n"
     settings["CONFIG_AUDIO_DIAGNOSTIC_PCM_UDP"] = "y" if pcm_server else "n"
     settings["CONFIG_AUDIO_DIAGNOSTIC_TDM_SLOTS"] = "y" if tdm_map else "n"
@@ -109,6 +120,18 @@ def main():
                         help="Separate build directory beneath this project")
     parser.add_argument("--audio-diagnostics", action="store_true",
                         help="Log PCM levels/AFE progress; use a separate diagnostic build by default")
+    parser.add_argument("--display-fps", action="store_true",
+                        help="Enable compile-time display FPS counters; audio diagnostics stay off")
+    parser.add_argument("--dma-wait", action="store_true",
+                        help="Test blocking SPI flush with immediate ISR wakeup")
+    parser.add_argument("--eaf-assets", type=Path,
+                        help="Directory containing holomate_idle.eaf4 and holomate_active.eaf4")
+    parser.add_argument("--gif-lzw-cache", action="store_true",
+                        help="Use the GIF decoder's preallocated 16 KiB LZW workspace")
+    parser.add_argument("--disable-device-aec", action="store_true",
+                        help="AEC-off A/B build; retain MMR, SE and conversation modes")
+    parser.add_argument("--response-latency", action="store_true",
+                        help="Log per-reply audio timings in a separate diagnostic build by default")
     parser.add_argument("--audio-pcm-server", type=validate_pcm_server,
                         help="Also stream tagged PCM points to an IPv4:port UDP receiver")
     parser.add_argument("--audio-tdm-map", action="store_true",
@@ -118,7 +141,8 @@ def main():
         parser.error("--audio-tdm-map requires --audio-pcm-server")
     diagnostics = args.audio_diagnostics or args.audio_pcm_server or args.audio_tdm_map
     default_directory = (TDM_MAP_BUILD if args.audio_tdm_map else
-                         DIAGNOSTIC_BUILD if diagnostics else DEFAULT_BUILD)
+                         DIAGNOSTIC_BUILD if diagnostics else
+                         RESPONSE_LATENCY_BUILD if args.response_latency else DEFAULT_BUILD)
     directory = args.build_dir or default_directory
     build_dir = (ROOT / directory).resolve()
     if not build_dir.is_relative_to(ROOT) or build_dir == ROOT:
@@ -134,7 +158,9 @@ def main():
     if build._detect_idf_version() < (6, 0, 1):
         parser.error("This board variant requires ESP-IDF >= 6.0.1; tested with 6.0.2")
 
-    settings = load_settings(args.audio_diagnostics, args.audio_pcm_server, args.audio_tdm_map)
+    settings = load_settings(args.audio_diagnostics, args.audio_pcm_server, args.audio_tdm_map,
+                             args.display_fps, args.response_latency, args.gif_lzw_cache,
+                             args.disable_device_aec, args.dma_wait, args.eaf_assets is not None)
     build_dir.mkdir(parents=True, exist_ok=True)
     defaults = build_dir / "variant.defaults"
     defaults_text = ("# Generated from board config.json; do not edit.\n" +
@@ -166,6 +192,8 @@ def main():
                "-D", "CMAKE_NINJA_FORCE_RESPONSE_FILE=ON",
                "-D", f"SDKCONFIG={sdkconfig}", "-D", f"SDKCONFIG_DEFAULTS={defaults_chain}",
                "-D", f"BOARD_NAME={BOARD}"]
+    if args.eaf_assets:
+        command += ["-D", f"HOLOMATE_EAF_ASSET_DIR={args.eaf_assets.resolve().as_posix()}"]
     # Retain dependency resolution/integrity checks, but skip the optional online
     # "newer versions available" scan when building an already locked project.
     environment = build_environment()

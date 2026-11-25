@@ -74,6 +74,13 @@ void Application::Initialize() {
     // Setup the audio service
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+    Settings conversation("conversation");
+    conversation_mode_ = conversation.GetInt("mode", 0) == 1 ? ConversationMode::Natural
+                                                             : ConversationMode::WakeOnly;
+    ESP_LOGI(TAG, "Conversation mode: %s; realtime server capability unverified",
+             GetConversationMode() == ConversationMode::Natural ? "NATURAL" : "WAKE_ONLY");
+#endif
     audio_service_.Start();
     ESP_LOGI(TAG, "After board/audio init");
     SystemInfo::PrintHeapStats();
@@ -86,6 +93,16 @@ void Application::Initialize() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED);
     };
     callbacks.on_vad_change = [this](bool speaking) {
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+        if (GetDeviceState() == kDeviceStateListening) {
+            response_latency_.OnVadChange(speaking);
+        }
+#endif
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+        if (speaking && GetDeviceState() == kDeviceStateSpeaking &&
+            GetDefaultListeningMode() == kListeningModeRealtime)
+            interruption_vad_seen_ = true;
+#endif
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
     };
     callbacks.on_playback_drained = [this]() {
@@ -94,6 +111,13 @@ void Application::Initialize() {
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+    callbacks.on_response_pcm_submitted = [this](uint32_t id, int64_t submitted_us) {
+        if (response_latency_.OnFirstPcm(id, submitted_us)) {
+            xEventGroupSetBits(event_group_, MAIN_EVENT_RESPONSE_LATENCY);
+        }
+    };
+#endif
     audio_service_.SetCallbacks(callbacks);
 
     // Add state change listeners
@@ -185,11 +209,20 @@ void Application::Run() {
         MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED;
+        MAIN_EVENT_STATE_CHANGED |
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+        MAIN_EVENT_RESPONSE_LATENCY |
+#endif
+        MAIN_EVENT_PLAYBACK_DRAINED;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+        if (bits & MAIN_EVENT_RESPONSE_LATENCY) {
+            response_latency_.Report();
+        }
+#endif
         if (bits & MAIN_EVENT_ERROR) {
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
@@ -247,6 +280,14 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+                if (GetDeviceState() != kDeviceStateListening &&
+                    !(GetDeviceState() == kDeviceStateSpeaking &&
+                      GetDefaultListeningMode() == kListeningModeRealtime))
+                    continue;
+                if (pending_listening_start_)
+                    continue;
+#endif
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
@@ -567,7 +608,12 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (GetDeviceState() == kDeviceStateSpeaking) {
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+        // A packet can reach the network callback before the main task enters
+        // Speaking. Include that delay even if the packet itself is dropped.
+        packet->response_latency_id = response_latency_.OnTtsPacket();
+#endif
+        if (GetDeviceState() == kDeviceStateSpeaking && !aborted_.load()) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
@@ -637,16 +683,32 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+                response_latency_.OnTtsStart();
+#endif
                 Schedule([this, display]() {
                     // Remove the previous response before the new one begins. In
                     // WeChat-style displays an empty message is intentionally a no-op.
                     pending_assistant_subtitle_clear_ = false;
                     display->SetChatMessage("assistant", "");
                     aborted_ = false;
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+                    interruption_vad_seen_ = false;
+#endif
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this, display]() {
+                    if (aborted_.load()) {
+                        // Button abort also needs to leave Speaking, even if it
+                        // did not explicitly request listening like wake/ASR.
+                        if (GetDeviceState() == kDeviceStateSpeaking) {
+                            SetDeviceState(listening_mode_ == kListeningModeManualStop
+                                               ? kDeviceStateIdle
+                                               : kDeviceStateListening);
+                        }
+                        return;
+                    }
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -674,6 +736,8 @@ void Application::InitializeProtocol() {
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
                     Schedule([this, display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
+                        if (aborted_.load())
+                            return;
                         pending_assistant_subtitle_clear_ = false;
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
@@ -682,7 +746,16 @@ void Application::InitializeProtocol() {
             }
         } else if (strcmp(type->valuestring, "stt") == 0) {
             auto text = cJSON_GetObjectItem(root, "text");
+            auto final = cJSON_GetObjectItem(root, "final");
+            // Existing protocol STT messages are final and have no "final" key.
+            const bool final_transcript = final == nullptr || cJSON_IsTrue(final);
             if (cJSON_IsString(text)) {
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+                if (final_transcript && text->valuestring[0] != '\0' &&
+                    GetDeviceState() == kDeviceStateListening) {
+                    response_latency_.OnFinalStt();
+                }
+#endif
                 std::vector<TextGlyph> glyphs;
                 uint8_t bpp = 0;
                 if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
@@ -690,7 +763,19 @@ void Application::InitializeProtocol() {
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
                 Schedule([this, display, message = std::string(text->valuestring),
-                          glyphs = std::move(glyphs), bpp]() {
+                          glyphs = std::move(glyphs), bpp, final_transcript]() {
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+                    if (GetDeviceState() == kDeviceStateSpeaking) {
+                        if (GetDefaultListeningMode() != kListeningModeRealtime ||
+                            !interruption_vad_seen_.load() ||
+                            !ConversationPolicy::CanInterrupt(GetConversationMode(), true,
+                                                              final_transcript, message))
+                            return;
+                        ESP_LOGI(TAG, "Natural interruption confirmed by server ASR");
+                        AbortSpeaking(kAbortReasonNone);
+                        SetDeviceState(kDeviceStateListening);
+                    }
+#endif
                     // A newer user transcript must not be erased by a late drain
                     // notification from the preceding assistant response.
                     pending_assistant_subtitle_clear_ = false;
@@ -998,6 +1083,16 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 
     auto state = GetDeviceState();
+#if !CONFIG_WAKE_WORD_DETECTION_IN_SPEAKING
+    if (state == kDeviceStateSpeaking) {
+        return;
+    }
+#endif
+#if !CONFIG_WAKE_WORD_DETECTION_IN_LISTENING
+    if (state == kDeviceStateListening) {
+        return;
+    }
+#endif
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
@@ -1115,6 +1210,9 @@ void Application::HandleStateChangedEvent() {
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
+#if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
+            response_latency_.Reset();
+#endif
             pending_assistant_subtitle_clear_ = false;
             // Keep a just-raised network error visible. SetDeviceState(idle)
             // queues STATE_CHANGED after Alert(), and the idle handler would
@@ -1136,6 +1234,9 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
+#if !CONFIG_WAKE_WORD_DETECTION_IN_LISTENING
+            audio_service_.EnableWakeWordDetection(false);
+#endif
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -1154,16 +1255,30 @@ void Application::HandleStateChangedEvent() {
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+            display->SetEmotion("neutral");
+#endif
 
+#if CONFIG_WAKE_WORD_DETECTION_IN_SPEAKING
+            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+#else
+            audio_service_.EnableWakeWordDetection(false);
+#endif
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+            audio_service_.EnableVoiceProcessing(GetDefaultListeningMode() == kListeningModeRealtime,
+                                                 false);
+#else
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
-                // Only AFE wake word can be detected in speaking mode
-                audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             }
+#endif
             audio_service_.ResetDecoder();
             break;
         case kDeviceStateNotifying:
             display->SetStatus(Lang::Strings::SPEAKING);
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+            display->SetEmotion("neutral");
+#endif
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             break;
@@ -1284,6 +1399,7 @@ void Application::Schedule(std::function<void()>&& callback) {
 void Application::AbortSpeaking(AbortReason reason) {
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
+    audio_service_.ResetDecoder();
     if (protocol_) {
         protocol_->SendAbortSpeaking(reason);
     }
@@ -1295,8 +1411,51 @@ void Application::SetListeningMode(ListeningMode mode) {
 }
 
 ListeningMode Application::GetDefaultListeningMode() const {
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+    // Keep the user's preference, but never stream playback echo without AEC.
+    return aec_mode_ != kAecOff && GetConversationMode() == ConversationMode::Natural
+               ? kListeningModeRealtime
+               : kListeningModeAutoStop;
+#endif
     return aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime;
 }
+
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+bool Application::SetConversationMode(ConversationMode mode) {
+    if (mode != ConversationMode::Natural && mode != ConversationMode::WakeOnly)
+        return false;
+    if (mode == GetConversationMode())
+        return true;
+    nvs_handle_t handle;
+    auto err = nvs_open("conversation", NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_i32(handle, "mode", static_cast<int32_t>(mode));
+        if (err == ESP_OK)
+            err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot persist conversation mode: %s", esp_err_to_name(err));
+        return false;
+    }
+    conversation_mode_ = mode;
+    interruption_vad_seen_ = false;
+    listening_mode_ = GetDefaultListeningMode();
+    recovery_listening_mode_ = listening_mode_;
+    auto state = GetDeviceState();
+    if (state == kDeviceStateSpeaking) {
+        // Preserve current TTS, resampler and AFE session when changing modes.
+        audio_service_.EnableVoiceProcessing(GetDefaultListeningMode() == kListeningModeRealtime, false);
+    }
+    if (protocol_ && protocol_->IsAudioChannelOpened() &&
+        (state == kDeviceStateSpeaking || state == kDeviceStateListening)) {
+        protocol_->SendStartListening(listening_mode_);
+    }
+    ESP_LOGI(TAG, "Conversation mode -> %s (no channel close)",
+             mode == ConversationMode::Natural ? "NATURAL" : "WAKE_ONLY");
+    return true;
+}
+#endif
 
 void Application::Reboot() {
     ESP_LOGI(TAG, "Rebooting...");

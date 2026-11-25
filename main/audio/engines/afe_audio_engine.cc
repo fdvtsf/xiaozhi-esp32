@@ -14,6 +14,7 @@
 #include <esp_vadn_models.h>
 
 #include "audio_service.h"
+#include "conversation_policy.h"
 #include "wake_words/custom_wake_word.h"
 
 #define TAG "AfeAudioEngine"
@@ -196,6 +197,12 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     const afe_mode_t afe_mode = dual_mic_with_reference ? AFE_MODE_LOW_COST : AFE_MODE_HIGH_PERF;
     ESP_LOGI(TAG, "AFE profile: type=%s, mode=%s", dual_mic_with_reference ? "FD" : "VC",
              dual_mic_with_reference ? "LOW_COST" : "HIGH_PERF");
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+    if (!dual_mic_with_reference) {
+        ESP_LOGE(TAG, "Dual conversation requires MMR input");
+        return false;
+    }
+#endif
     afe_config_t* afe_config = afe_config_init(input_format.c_str(), models_, afe_type, afe_mode);
     if (afe_config == nullptr) {
         ESP_LOGE(TAG, "Failed to create AFE configuration");
@@ -206,6 +213,9 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     // device-AEC feature is compiled out. In that build AEC must not be created,
     // so a later runtime state transition cannot accidentally enable it.
     afe_config->aec_init = codec_->input_reference() && kUseDeviceAec;
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+    afe_config->se_init = true;
+#endif
     if (dual_mic_with_reference) {
         // MMR A/B test: reduce NLP suppression; retain the FD/SE profile defaults.
         afe_config->aec_nlp_level = AEC_NLP_LEVEL_NORMAL;
@@ -244,10 +254,12 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->agc_init = true;
     afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
 
+#if CONFIG_AUDIO_DIAGNOSTICS
     ESP_LOGI(TAG, "Before AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+#endif
     afe_iface_ = esp_afe_handle_from_config(afe_config);
     if (afe_iface_ != nullptr) {
         afe_data_ = afe_iface_->create_from_config(afe_config);
@@ -298,8 +310,16 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     if (wake_detector_ == WakeDetector::kWakeNet) {
         afe_iface_->disable_wakenet(afe_data_);
     }
-    if (codec_->input_reference()) {
+    if (codec_->input_reference() && kUseDeviceAec) {
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+        // Both conversation modes use continuous AEC, including idle wake.
+        // No playback notifications, tail timers or mode-dependent bypass.
+        afe_iface_->enable_aec(afe_data_);
+        applied_aec_ = true;
+        ESP_LOGI(TAG, "AEC policy=FIXED_ON; runtime=1; SE unchanged");
+#else
         afe_iface_->disable_aec(afe_data_);
+#endif
     }
     afe_iface_->print_pipeline(afe_data_);
 
@@ -342,10 +362,12 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
                                : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
     ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d", detector,
              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
+#if CONFIG_AUDIO_DIAGNOSTICS
     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+#endif
     return true;
 }
 
@@ -384,15 +406,9 @@ void AfeAudioEngine::EnableWakeWordDetection(bool enable) {
     // WakeNet enable/disable on the AFE instance is applied by ProcessingTask
     // (see ApplyAfeControls), driven by the kWakeWordEnabled bit.
     if (enable) {
-        if (wake_detector_ == WakeDetector::kMultiNet) {
-            custom_wake_word_->Start();
-        }
         xEventGroupSetBits(event_group_, kWakeWordEnabled);
     } else {
         xEventGroupClearBits(event_group_, kWakeWordEnabled);
-        if (wake_detector_ == WakeDetector::kMultiNet) {
-            custom_wake_word_->Stop();
-        }
     }
     UpdateActiveState();
 }
@@ -495,29 +511,46 @@ void AfeAudioEngine::UpdateAecState() {
 }
 
 void AfeAudioEngine::ApplyAfeControls() {
+    // Never wait behind a feed blocked on a full ring buffer: fetch must drain it.
+    std::unique_lock<std::mutex> input_lock(input_buffer_mutex_, std::try_to_lock);
+    if (!input_lock.owns_lock()) {
+        afe_control_dirty_ = true;
+        return;
+    }
     EventBits_t bits = xEventGroupGetBits(event_group_);
-    if (wake_detector_ == WakeDetector::kWakeNet) {
-        if (bits & kWakeWordEnabled) {
-            afe_iface_->enable_wakenet(afe_data_);
-        } else {
-            afe_iface_->disable_wakenet(afe_data_);
+    const bool wake_enabled = (bits & kWakeWordEnabled) != 0;
+    if (wake_enabled != applied_wake_word_) {
+        if (wake_detector_ == WakeDetector::kMultiNet) {
+            if (wake_enabled)
+                custom_wake_word_->Start();
+            else
+                custom_wake_word_->Stop();
+        } else if (wake_detector_ == WakeDetector::kWakeNet) {
+            if (wake_enabled)
+                afe_iface_->enable_wakenet(afe_data_);
+            else
+                afe_iface_->disable_wakenet(afe_data_);
         }
+        applied_wake_word_ = wake_enabled;
     }
     if (codec_->input_reference() && kUseDeviceAec) {
-        const bool enable_aec = ((bits & kWakeWordEnabled) && (bits & kWakeWordAecEnabled)) ||
-                                (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
-        if (enable_aec) {
-            afe_iface_->enable_aec(afe_data_);
-        } else {
-            afe_iface_->disable_aec(afe_data_);
+        bool enable_aec = ((bits & kWakeWordEnabled) && (bits & kWakeWordAecEnabled)) ||
+                          (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
+#if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
+        enable_aec = ConversationPolicy::NeedsAec(true, enable_aec);
+#endif
+        if (enable_aec != applied_aec_) {
+            if (enable_aec)
+                afe_iface_->enable_aec(afe_data_);
+            else
+                afe_iface_->disable_aec(afe_data_);
+            applied_aec_ = enable_aec;
+            ESP_LOGI(TAG, "AEC runtime=%d; SE unchanged", enable_aec);
         }
     }
 #if CONFIG_AUDIO_DIAGNOSTICS
     AudioDiagnostics::Get().AppliedControls(
-        wake_detector_ == WakeDetector::kWakeNet && (bits & kWakeWordEnabled),
-        codec_->input_reference() && kUseDeviceAec &&
-            (((bits & kWakeWordEnabled) && (bits & kWakeWordAecEnabled)) ||
-             (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled))));
+        wake_detector_ == WakeDetector::kWakeNet && (bits & kWakeWordEnabled), applied_aec_);
 #endif
 }
 
@@ -698,7 +731,9 @@ void AfeAudioEngine::EncodeWakeWordData() {
     wake_word_encode_task_ = xTaskCreateStatic(
         [](void* arg) {
             auto* engine = static_cast<AfeAudioEngine*>(arg);
-            auto start_time = esp_timer_get_time();
+#if CONFIG_AUDIO_DIAGNOSTICS
+            const auto start_time = esp_timer_get_time();
+#endif
             esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
             void* encoder_handle = nullptr;
             auto ret =
@@ -719,7 +754,9 @@ void AfeAudioEngine::EncodeWakeWordData() {
             int outbuf_size = 0;
             esp_opus_enc_get_frame_size(encoder_handle, &frame_size, &outbuf_size);
             frame_size /= sizeof(int16_t);
+#if CONFIG_AUDIO_DIAGNOSTICS
             int packets = 0;
+#endif
             std::vector<int16_t> input(frame_size);
             esp_audio_enc_in_frame_t in = {};
             esp_audio_enc_out_frame_t out = {};
@@ -743,7 +780,9 @@ void AfeAudioEngine::EncodeWakeWordData() {
                     engine->wake_word_opus_.emplace_back(opus_buf.data(),
                                                          opus_buf.data() + out.encoded_bytes);
                     engine->wake_word_cv_.notify_all();
+#if CONFIG_AUDIO_DIAGNOSTICS
                     ++packets;
+#endif
                 } else {
                     ESP_LOGE(TAG, "Failed to encode wake-word audio: %d", ret);
                 }
@@ -751,8 +790,10 @@ void AfeAudioEngine::EncodeWakeWordData() {
 
             engine->wake_word_audio_cache_.Clear();
             esp_opus_enc_close(encoder_handle);
+#if CONFIG_AUDIO_DIAGNOSTICS
             ESP_LOGI(TAG, "Encoded wake word into %d packets in %ld ms", packets,
                      static_cast<long>((esp_timer_get_time() - start_time) / 1000));
+#endif
             {
                 std::lock_guard<std::mutex> lock(engine->wake_word_mutex_);
                 engine->wake_word_opus_.emplace_back();

@@ -1168,6 +1168,15 @@ idf_component_register(SRCS ${SOURCES}
 # dialect; pin the baseline so main/ does not depend on it.
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     target_compile_options(${COMPONENT_LIB} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++23>)
+    if(CONFIG_HOLOMATE_EAF_EXPRESSIONS)
+        foreach(clip IN ITEMS holomate_idle.eaf4 holomate_active.eaf4)
+            set(clip_path "${HOLOMATE_EAF_ASSET_DIR}/${clip}")
+            if(NOT EXISTS "${clip_path}")
+                message(FATAL_ERROR "Missing EAF4 asset: ${clip_path}")
+            endif()
+            target_add_binary_data(${COMPONENT_LIB} "${clip_path}" BINARY)
+        endforeach()
+    endif()
 endif()
 
 # Use target_compile_definitions to define the reported board identity

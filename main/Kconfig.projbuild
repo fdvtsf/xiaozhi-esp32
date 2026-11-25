@@ -980,6 +980,14 @@ config SEND_WAKE_WORD_DATA
     help
         Send wake word data to the server as the first message of the conversation and wait for response
 
+config WAKE_WORD_DETECTION_IN_SPEAKING
+    bool "Enable Wake Word Detection During TTS Playback"
+    depends on USE_AFE_WAKE_WORD
+    default n
+    help
+        Allow the AFE wake word to interrupt assistant speech.
+        This does not affect standby or listening wake word detection.
+
 config WAKE_WORD_DETECTION_IN_LISTENING
     bool "Enable Wake Word Detection in Listening Mode"
     default n
@@ -1023,12 +1031,64 @@ config USE_DEVICE_AEC
     help
         To work properly, device-side AEC requires a clean output reference path from the speaker signal and physical acoustic isolation between the microphone and speaker.
 
+config HOLOMATE_DUAL_CONVERSATION_MODE
+    bool "HoloMate persistent natural / wake-only conversation"
+    default y
+    depends on BOARD_TYPE_HOLOMATE_WAVESHARE_S3_LCD_1_3 && USE_AUDIO_PROCESSOR
+    help
+        Natural interruption requires server realtime ASR and TTS cancellation.
+        Default wake-only. When device AEC is compiled in, it stays on in both
+        modes. Dual-mic SE also stays enabled in AEC-off diagnostic builds.
+
 config USE_SERVER_AEC
     bool "Enable Server-Side AEC (Unstable)"
     default n
     depends on USE_AUDIO_PROCESSOR
     help
         To work perperly, server-side AEC requires server support
+
+config HOLOMATE_GIF_LZW_CACHE
+    bool "HoloMate GIF preallocated LZW workspace"
+    default n
+    depends on BOARD_TYPE_HOLOMATE_WAVESHARE_S3_LCD_1_3
+    help
+        Use the local GIF decoder's cached LZW implementation. Adds 16 KiB
+        to each open GIF allocation in the LVGL heap. Opt-in for A/B tests.
+
+config DISPLAY_FPS_DIAGNOSTICS
+    bool "HoloMate SPI display FPS diagnostics (runtime overhead when enabled)"
+    default n
+    depends on BOARD_TYPE_HOLOMATE_WAVESHARE_S3_LCD_1_3
+    help
+        Measure GIF submissions and last-strip SPI completion separately.
+        Print aggregates every five seconds. Disabled builds exclude all added
+        counters, timing, callbacks, timers and logging at preprocessing time.
+
+config HOLOMATE_EAF_EXPRESSIONS
+    bool "HoloMate experimental two-clip EAF4 expressions"
+    default n
+    depends on BOARD_TYPE_HOLOMATE_WAVESHARE_S3_LCD_1_3
+    help
+        Play embedded idle and non-idle EAF4 clips. Uses the existing
+        LVGL image and falls back to the original emotion assets on error.
+
+config HOLOMATE_SPI_FLUSH_BLOCKING_WAIT
+    bool "HoloMate SPI DMA blocking wait"
+    default n
+    depends on BOARD_TYPE_HOLOMATE_WAVESHARE_S3_LCD_1_3
+    help
+        Compare the existing LVGL busy wait with a semaphore and an explicit
+        ISR yield. This experiment affects only the SPI display path.
+
+config RESPONSE_LATENCY_DIAGNOSTICS
+    bool "HoloMate response latency diagnostics"
+    default n
+    depends on BOARD_TYPE_HOLOMATE_WAVESHARE_S3_LCD_1_3 && USE_AUDIO_PROCESSOR
+    help
+        Log one device-side timing summary per reply with audio playback.
+        Measure local VAD end, final STT, TTS start, the first audio packet
+        after TTS start and the first PCM submission. Disabled builds exclude all
+        instrumentation, fields and callbacks at preprocessing time.
 
 config AUDIO_DIAGNOSTICS
     bool "Enable compile-time audio diagnostics"
