@@ -362,6 +362,11 @@ void AudioService::AudioOutputTask() {
             task.response_latency_id != 0 && !task.pcm.empty() ? esp_timer_get_time() : 0;
 #endif
         codec_->OutputData(task.pcm);
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+        if (task.tts_animation_id != 0 && !task.pcm.empty() && callbacks_.on_tts_pcm_submitted) {
+            callbacks_.on_tts_pcm_submitted(task.tts_animation_id);
+        }
+#endif
 #if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
         if (submitted_us != 0 && callbacks_.on_response_pcm_submitted) {
             callbacks_.on_response_pcm_submitted(task.response_latency_id, submitted_us);
@@ -423,6 +428,9 @@ void AudioService::OpusCodecTask() {
             task.timestamp = packet->timestamp;
             task.playback_id = packet->playback_id;
             task.media_position_ms = packet->media_position_ms;
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+            task.tts_animation_id = packet->tts_animation_id;
+#endif
 #if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
             task.response_latency_id = packet->response_latency_id;
 #endif

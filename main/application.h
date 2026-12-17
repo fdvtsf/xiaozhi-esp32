@@ -130,6 +130,9 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    uint32_t GetTtsAnimationPcmCount() const { return tts_animation_pcm_count_.load(); }
+#endif
 
     /**
      * Reset protocol resources (thread-safe)
@@ -163,6 +166,13 @@ private:
 
     bool has_server_time_ = false;
     std::atomic<bool> aborted_{false};
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    std::atomic<uint32_t> tts_animation_id_{0};
+    std::atomic<uint32_t> tts_animation_pcm_count_{0};
+    uint32_t tts_animation_sequence_ = 0;
+    bool tts_animation_stop_pending_ = false;
+    void ClearTtsAnimation();
+#endif
 #if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
     std::atomic<ConversationMode> conversation_mode_{ConversationMode::WakeOnly};
     std::atomic<bool> interruption_vad_seen_{false};

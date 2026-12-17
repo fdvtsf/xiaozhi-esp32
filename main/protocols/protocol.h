@@ -15,6 +15,9 @@ struct AudioStreamPacket {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    uint32_t tts_animation_id = 0;
+#endif
 #if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
     uint32_t response_latency_id = 0;
 #endif

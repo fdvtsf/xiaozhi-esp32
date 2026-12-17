@@ -90,6 +90,10 @@ public:
 #if CONFIG_HOLOMATE_EAF_EXPRESSIONS
     ~HoloMateWaveshareDisplay() override {
         DisplayLockGuard lock(this);
+        if (tts_animation_timer_) {
+            lv_timer_delete(tts_animation_timer_);
+        }
+        StopEaf();
     }
 #endif
 
@@ -104,14 +108,36 @@ public:
         ConfigureFullscreenEmotion();
     }
 
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    void SetTtsAnimationTracking(bool enabled) override {
+        DisplayLockGuard lock(this);
+        tts_idle_started_ = false;
+        if (!enabled) {
+            if (tts_animation_timer_) {
+                lv_timer_pause(tts_animation_timer_);
+            }
+            SetTtsAnimationActive(false);
+            return;
+        }
+        tts_pcm_count_ = Application::GetInstance().GetTtsAnimationPcmCount();
+        if (!tts_animation_timer_) {
+            tts_animation_timer_ = lv_timer_create([](lv_timer_t* timer) {
+                auto* self = static_cast<HoloMateWaveshareDisplay*>(lv_timer_get_user_data(timer));
+                self->UpdateTtsAnimation();
+            }, 10, this);
+        } else {
+            lv_timer_reset(tts_animation_timer_);
+            lv_timer_resume(tts_animation_timer_);
+        }
+    }
+#endif
+
     void SetEmotion(const char* emotion) override {
 #if CONFIG_HOLOMATE_EAF_EXPRESSIONS
         {
             DisplayLockGuard lock(this);
-            // Listening also requests "neutral", as does the start of TTS.
-            // Select by playback state so "neutral" does not stop the talking clip.
             const auto state = Application::GetInstance().GetDeviceState();
-            const bool idle = state != kDeviceStateSpeaking && state != kDeviceStateNotifying;
+            const bool idle = !tts_animation_active_ && state != kDeviceStateNotifying;
             if (emoji_image_ != nullptr && ShowEaf(idle)) {
                 HideUiOverlays();
                 ConfigureFullscreenEmotion();
@@ -175,6 +201,42 @@ private:
             }
             esp_eaf_player_close(eaf_player_);
             eaf_player_ = nullptr;
+        }
+    }
+
+    static constexpr uint32_t kTtsIdleGraceMs = 100;
+    lv_timer_t* tts_animation_timer_ = nullptr;
+    uint32_t tts_pcm_count_ = 0;
+    uint32_t tts_idle_since_ = 0;
+    bool tts_idle_started_ = false;
+    bool tts_animation_active_ = false;
+
+    // Called with the LVGL lock held; MCP can block the application task, not this timer.
+    void SetTtsAnimationActive(bool active) {
+        if (tts_animation_active_ != active) {
+            tts_animation_active_ = active;
+            SetEmotion("neutral");
+        }
+    }
+
+    void UpdateTtsAnimation() {
+        auto& app = Application::GetInstance();
+        const uint32_t count = app.GetTtsAnimationPcmCount();
+        if (count != tts_pcm_count_) {
+            tts_pcm_count_ = count;
+            tts_idle_started_ = false;
+            SetTtsAnimationActive(true);
+        }
+        if (!tts_animation_active_ || !app.GetAudioService().IsPlaybackIdle()) {
+            tts_idle_started_ = false;
+            return;
+        }
+        if (!tts_idle_started_) {
+            tts_idle_since_ = lv_tick_get();
+            tts_idle_started_ = true;
+        } else if (lv_tick_elaps(tts_idle_since_) >= kTtsIdleGraceMs) {
+            SetTtsAnimationActive(false);
+            tts_idle_started_ = false;
         }
     }
 

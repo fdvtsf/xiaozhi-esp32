@@ -105,6 +105,13 @@ void Application::Initialize() {
 #endif
         xEventGroupSetBits(event_group_, MAIN_EVENT_VAD_CHANGE);
     };
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    callbacks.on_tts_pcm_submitted = [this](uint32_t id) {
+        if (tts_animation_id_.load() == id && !aborted_.load()) {
+            tts_animation_pcm_count_.fetch_add(1);
+        }
+    };
+#endif
     callbacks.on_playback_drained = [this]() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_PLAYBACK_DRAINED);
     };
@@ -251,6 +258,11 @@ void Application::Run() {
         if (bits & MAIN_EVENT_PLAYBACK_DRAINED) {
             const bool playback_idle = audio_service_.IsPlaybackIdle();
             if (playback_idle) {
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+                if (tts_animation_stop_pending_) {
+                    ClearTtsAnimation();
+                }
+#endif
                 notify_player_.OnPlaybackDrained();
                 if (pending_assistant_subtitle_clear_) {
                     pending_assistant_subtitle_clear_ = false;
@@ -614,6 +626,9 @@ void Application::InitializeProtocol() {
         packet->response_latency_id = response_latency_.OnTtsPacket();
 #endif
         if (GetDeviceState() == kDeviceStateSpeaking && !aborted_.load()) {
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+            packet->tts_animation_id = tts_animation_id_.load();
+#endif
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
@@ -632,6 +647,9 @@ void Application::InitializeProtocol() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+            ClearTtsAnimation();
+#endif
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
         });
@@ -691,6 +709,14 @@ void Application::InitializeProtocol() {
                     // WeChat-style displays an empty message is intentionally a no-op.
                     pending_assistant_subtitle_clear_ = false;
                     display->SetChatMessage("assistant", "");
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+                    ClearTtsAnimation();
+                    if (++tts_animation_sequence_ == 0) {
+                        ++tts_animation_sequence_;
+                    }
+                    display->SetTtsAnimationTracking(true);
+                    tts_animation_id_.store(tts_animation_sequence_);
+#endif
                     aborted_ = false;
 #if CONFIG_HOLOMATE_DUAL_CONVERSATION_MODE
                     interruption_vad_seen_ = false;
@@ -720,7 +746,13 @@ void Application::InitializeProtocol() {
                     // but decoded audio can still be queued locally. Keep the final
                     // sentence visible until the speaker has actually drained.
                     pending_assistant_subtitle_clear_ = true;
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+                    tts_animation_stop_pending_ = tts_animation_id_.load() != 0;
+#endif
                     if (audio_service_.IsPlaybackIdle()) {
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+                        ClearTtsAnimation();
+#endif
                         pending_assistant_subtitle_clear_ = false;
                         display->SetChatMessage("assistant", "");
                     }
@@ -1396,9 +1428,20 @@ void Application::Schedule(std::function<void()>&& callback) {
     xEventGroupSetBits(event_group_, MAIN_EVENT_SCHEDULE);
 }
 
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+void Application::ClearTtsAnimation() {
+    tts_animation_id_.store(0);
+    tts_animation_stop_pending_ = false;
+    Board::GetInstance().GetDisplay()->SetTtsAnimationTracking(false);
+}
+#endif
+
 void Application::AbortSpeaking(AbortReason reason) {
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    ClearTtsAnimation();
+#endif
     audio_service_.ResetDecoder();
     if (protocol_) {
         protocol_->SendAbortSpeaking(reason);

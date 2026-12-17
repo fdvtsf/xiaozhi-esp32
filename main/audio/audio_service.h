@@ -88,6 +88,9 @@ struct AudioServiceCallbacks {
     std::function<void(void)> on_audio_testing_queue_full;
     // Fired when the decode/playback queues and their in-flight work are drained.
     std::function<void(void)> on_playback_drained;
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    std::function<void(uint32_t)> on_tts_pcm_submitted;
+#endif
     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
 #if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
     std::function<void(uint32_t id, int64_t submitted_us)> on_response_pcm_submitted;
@@ -106,6 +109,9 @@ struct AudioTask {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    uint32_t tts_animation_id = 0;
+#endif
 #if CONFIG_RESPONSE_LATENCY_DIAGNOSTICS
     uint32_t response_latency_id = 0;
 #endif

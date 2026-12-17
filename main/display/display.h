@@ -44,6 +44,9 @@ public:
     virtual void ShowNotification(const char* notification, int duration_ms = 3000);
     virtual void ShowNotification(const std::string& notification, int duration_ms = 3000);
     virtual void SetEmotion(const char* emotion);
+#if CONFIG_HOLOMATE_EAF_EXPRESSIONS
+    virtual void SetTtsAnimationTracking(bool) {}
+#endif
     virtual void SetChatMessage(const char* role, const char* content);
     virtual void ClearChatMessages();
     virtual void SetTheme(Theme* theme);
